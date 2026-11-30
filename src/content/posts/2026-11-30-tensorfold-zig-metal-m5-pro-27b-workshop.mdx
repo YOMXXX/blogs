@@ -1,0 +1,119 @@
+---
+title: "TensorFold 实测：一个 Zig 二进制在 M5 Pro 上跑 27B 模型"
+description: "无 Python、无 MLX 依赖，TensorFold 用一个 Zig 二进制直接在 Metal 上跑 LLM。本文在 M5 Pro 48GB 上实测 2B 与 27B 两档模型的加载、吞吐、并发与内存，并给出六条真实踩坑记录。"
+column: "workshop"
+tags: ["TensorFold", "Zig", "Apple Silicon", "Metal", "本地推理", "推理引擎"]
+pubDate: 2026-11-30
+template: "classic"
+featured: false
+tldr: "在 M5 Pro 48GB 上实测 TensorFold v1.3.7：27B 模型加载 92 秒、峰值内存 21.4GB、单流 26-30 tok/s（官方宣称 47，本文记录了差距与原因）；2B 模型加载不到 2 秒、4 路并发聚合 245 tok/s。附六条踩坑：start --check 会自动拉最大模型、pull 有缓存锁、贪心采样反而拖慢 DFlash2。"
+author: "YOMXXX"
+faq:
+  - q: "TensorFold 和 Ollama、llama.cpp 有什么区别？"
+    a: "最大的区别是技术栈与协议面。TensorFold 是一个 Zig 编写的原生二进制，内核直接编译成 Metal/CUDA 代码，不依赖 Python 或 MLX 运行时；同时原生提供 OpenAI 与 Anthropic 两套 API 协议，可以直接把 Claude Code 指向本地模型。Ollama 与 llama.cpp 生态更成熟、模型格式覆盖更广，但协议适配和多后端一体化程度不如 TensorFold。"
+  - q: "48GB 内存的 Mac 能跑多大的模型？"
+    a: "本文实测 27B 4-bit 量化模型没有问题：权重加运行时峰值 21.4GB，还留有约 27GB 给系统与其他应用。按 TensorFold 自己的设备检查，48GB 机器的权重上限是 31.6GB（70% 内存上限减去预留），所以 30B 级别的 4-bit 模型都能装下，但建议给上下文缓存留出余量，官方启动日志会明确报出每个模型的内存预算。"
+  - q: "为什么实测吞吐低于官方宣称的 47 tok/s？"
+    a: "官方数字是特定配置下的测量值。本文贪心采样下只测到 26.4 tok/s，默认采样长输出 30.2 tok/s，关键差异在 DFlash2 草稿器的接受率：贪心只有 7%，默认采样 11-12%。投机解码的收益高度依赖草稿接受率，任务类型、提示词和采样参数都会影响它。复现他人数字时，先对齐采样参数和草稿配置。"
+  - q: "思考模式对本地小模型有什么影响？"
+    a: "影响很大。TensorFold 默认开启思考模式，推理内容走 reasoning_content 字段，但 max_tokens 是思考与回答合计预算。本文在 2B 模型上给 200 个 token，结果全部被思考消耗，正文为空；27B 给 300 个 token 同样全变思考。本地部署要么传 chat_template_kwargs 关闭思考，要么把 max_tokens 放大到 1000 以上。"
+  - q: "这类本地推理引擎适合接入编码智能体吗？"
+    a: "有条件适合。TensorFold 原生支持 Anthropic Messages 协议，官方文档专门写了 Claude Code 接入路径，前缀缓存设计也针对编码会话的重复前缀做了优化。但要注意两点：27B 级模型在编码任务上的能力与云端旗舰模型仍有明显差距；本文实测 27B 并发几乎不扩展，单人使用没问题，多人共享一台服务器则要重新评估吞吐。"
+---
+
+上周五我在读 HN 的时候注意到一个问题：在 Apple Silicon 上跑本地模型，几乎所有教程都默认你要装 Python、装 MLX、再装一层 Ollama 或者 llama.cpp。这套栈能跑，但每一层都在加启动时间和排查难度。TensorFold 想砍掉所有中间层：一个 Zig 编译出来的原生二进制，读 checkpoint、分词、直接调度 Metal 或 CUDA 内核，然后对外吐标准协议。上周五它发了 v1.3.7，GitHub 星标 2500 多，Apache-2.0 协议。我在自己的 M5 Pro（48GB 统一内存、15 核 CPU、16 核 GPU、Metal 4）上把 2B 和 27B 两档模型各跑了一轮，下面是完整的过程、数据和踩坑记录。
+
+## 安装：先踩第一个坑
+
+官方 Mac 快速开始只有一行 `brew install ashhart/tensorfold/tensorfold`。我在机器上跑了一遍，Homebrew 克隆 tap 仓库时 git 走 HTTPS 直接连不上（我本地代理转发 GitHub 的 git 流量一直不稳），重试两次都超时。最终改走 release 页直接下载 tarball：macOS arm64 包只有 9.3MB，自带 sha256 校验文件，解压后 `bin/` 目录里就一个 `tensorfold-native` 二进制。
+
+```sh
+curl -fLO "https://github.com/ashhart/TensorFold/releases/download/v1.3.7/tensorfold-1.3.7-macos-arm64.tar.gz"
+shasum -a 256 -c tensorfold-1.3.7-macos-arm64.tar.gz.sha256
+tar -xzf tensorfold-1.3.7-macos-arm64.tar.gz
+./tensorfold-1.3.7-macos-arm64/bin/tensorfold-native device
+```
+
+`device` 子命令的输出值得贴一下，它把这台机器能吃什么模型说得非常清楚：Apple M5 Pro、48GB 统一内存、Metal 后端可用，支持的量化格式列了一整排（MLX 2/3/4/5/6/8-bit、NVFP4、MXFP4、FP8、int4 等），最关键的一行是「Memory for model weights: 31.6 GiB」——权重预算是内存的 70% 减去 2GB 预留，这个数字后面还会反复出现。
+
+## 模型目录：三列数据选型
+
+`tensorfold models` 会列出当前机器能装下的全部模型，按内存占用从大到小排，每行三个参考值：内存、质量分、单流速度。质量分是官方用 228 题测试集跑出来的（贪心、关思考），速度列标明了是同芯片实测还是从别的芯片外推。我摘几行关键的：
+
+| 模型 | 内存 | 质量分 | 速度 |
+| --- | --- | --- | --- |
+| Qwen3.8-27B, MLX 4-bit + DFlash2 | 20.5 GiB | 88% | 47 tok/s（M5 Pro 实测） |
+| Nemotron 3.5 Lightning 30B-A3B, MLX 4-bit | 19.3 GiB | 84% | 约 131 tok/s（M5 Max 外推） |
+| LFM2.5-24B-A2B, MLX 4-bit | 14.6 GiB | 76% | 约 68 tok/s（M5 Ultra 外推） |
+| Qwen3.5-2B, MLX 4-bit | 3.6 GiB | 62% | 未测 |
+
+注意 Qwen3.5-2B 那行写着「未测」——这正好给了我一个自己补数据的机会。
+
+## 2B 实测：加载快到离屏，并发能翻倍
+
+先说结论：2B 档的整体体验非常好，适合当常驻服务。模型拉取 1.6GB，走代理 92 秒下完（速度稳定在 21.7MB/s）。启动服务的完整日志里有几行很有信息量：
+
+```text
+info: qwen3.5: 3.7 GiB kept wired between requests, inside 70% of 48 GiB of RAM
+[tensorfold] serving local-model at http://127.0.0.1:8080/v1
+  (sampling: greedy; drafts: copies only; context: 262144; loaded in 1.9s)
+```
+
+加载 1.9 秒（重启后热加载只要 0.8 秒），默认上下文 262144，常驻 3.7GB。`/memory` 诊断端点报告进程物理占用 4.26GB、生命周期峰值 4.99GB。也就是说这台机器上跑一个 26 万 token 上下文的服务，常驻成本不到 5GB。
+
+吞吐方面，关思考、贪心采样、200 字短文生成：112 个 completion token 用时 1.12 秒，约 100 tok/s；服务端日志给出的引擎口径是 128.6 tok/s（含草稿轮次），TTFT 0.03 到 0.06 秒。4 路并发压测更有意思：单路降到 66 到 77 tok/s，但聚合吞吐 245.7 tok/s，是单流的 2.4 倍，TTFT 依然全部在 115ms 以内。共享轮次调度在 2B 这个尺寸上扩展性很好。
+
+但 2B 的质量问题也很真实。我问它「介绍 Apple Metal 框架」，它写了一篇关于钢铁框架的短文；问「什么是投机解码」，它给出了一个完全不通的经济学式定义。官方目录给它的质量分 62% 不是随便标的。我的判断：2B 档只适合做格式化、路由、分类这类封闭任务，别拿它回答开放域知识问题。
+
+## 27B 实测：官方宣称 47，我测到 30
+
+27B 是另一个世界。两个仓库加起来 18.5GB（主模型 14.95GB 加 DFlash2 草稿器 3.58GB），下载约 13 分钟。启动日志明显变厚：
+
+```text
+info: qwen27: 20.7 GiB kept wired between requests, inside 70% of 48 GiB of RAM
+info: Qwen3.8-27B: 4 streams of 32768 tokens, DFlash2 drafts for all 4 streams
+warning: memory pressure: one more stream only when none runs, no new kept prompt states...
+[tensorfold] serving local-model at http://127.0.0.1:8080/v1
+  (sampling: temperature 1.0, top_k 20, top_p 0.95; drafts: DFlash2 + copies;
+   context: 32768; loaded in 92.4s)
+```
+
+加载 92.4 秒，20.7GB 权重常驻，4 路并发流、每路 32768 上下文，DFlash2 草稿器覆盖全部 4 路进程峰值 21.37GB。注意上下文从 2B 的 262144 降到了 32768——大模型的并发能力和上下文长度是拿内存换的。
+
+吞吐实测我跑了三组：贪心加关思考 26.4 tok/s（DFlash2 接受率 7%）；默认采样关思考、600 字长文 30.2 tok/s（接受率 11%）；开思考 30.4 tok/s（接受率 12%）。都低于官方 47 tok/s 的实测口径，差距大概率在轮次配置上——启动日志里有一行「lone loop=serial width=16」，单独请求走串行循环，官方测速时可能对齐了不同的并行轮次参数。这个差距我如实记录，不下定论。
+
+回答质量则是实打实的提升：同样问 Apple Metal，27B 准确说出了它是 macOS 与 iOS 的底层图形与计算 API、统一内存、GPU 矩阵加速，还点出了数据不出设备的隐私优势。投机解码的原理题它也能写出「草稿模型提出候选、目标模型批量验证」的正确结构。88% 的质量分可信。
+
+并发上有一个反直觉的实测结果：4 路并发的聚合吞吐只有 32.3 tok/s，单路最低掉到 6.3 tok/s——几乎不扩展。2B 的 2.4 倍扩展在这里完全消失，结合启动日志的 serial width=16 和内存压力警告，我的判断是 48GB 机器上 27B 已经贴近内存上限，并发轮次被压缩了。想给 27B 做多人共享服务，64GB 起步比较稳妥。
+
+## 双协议：给 Claude Code 指个路
+
+TensorFold 同时提供 OpenAI（chat/completions）和 Anthropic（/v1/messages）两套协议，我两个都实测通过。Anthropic 那边的事件流是标准的 message_start、content_block_delta、message_stop 序列，usage 里连 thinking_tokens 字段都有。这意味着你可以把 Claude Code 直接指向本地：
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_API_KEY=tf-local-test-key
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768
+claude --model local-model
+```
+
+官方文档专门强调了一个细节：一定要传 `--model local-model`，否则 Claude Code 会用默认的 Anthropic 模型 ID，并按那个 ID 假设模型能力，把上下文窗口当成 1M token，导致压缩时机全错。`CLAUDE_CODE_MAX_CONTEXT_TOKENS` 要和服务器实际服务的 `--context` 对齐。
+
+## 踩坑清单
+
+这轮实测踩的坑，按遇到顺序列：
+
+1. **brew tap 克隆超时**。Homebrew 克隆 tap 走 git over HTTPS，代理不稳时直接失败。release tarball 是可靠后备，9.3MB 加校验文件。
+2. **`start --check --yes` 会自动拉「最大能装下」的模型**。我在 48GB 机器上跑它，它选中了 23.7GB 的 LFM2.5-24B 8-bit 准备下载。除非你想好了要这个行为，否则先手动 `tensorfold pull` 指定模型再 start。
+3. **pull 有缓存锁**。两个 pull 并发跑，第二个直接报「cache is busy or cannot be locked」。批量下模型要串行。
+4. **代理变量要显式传给二进制**。tensorfold 的下载器在没有 HTTPS_PROXY 时直连 Hugging Face，我这边直连超时；显式 export 代理后速度稳定 21.7MB/s。
+5. **思考模式吃掉 max_tokens**。默认开启，预算合计。2B 给 200 个 token 全变思考、正文为空。用 `chat_template_kwargs {"enable_thinking": false}` 关闭，或启动时加 `--no-thinking`。
+6. **贪心采样反而拖慢 DFlash2**。贪心下草稿接受率从 11-12% 掉到 7%，吞吐从 30 降到 26.4。投机解码的收益和采样策略耦合，别想当然。
+
+## 工程判断
+
+TensorFold 值得留下的理由：单一二进制、零 Python 依赖、协议面齐全、内存与确定性做得非常认真（每个响应都有 sha，同配置输出逐字节一致，服务端日志直接给草稿接受率和 TTFT）。诊断面也超出同类：`/memory`、`device`、`capabilities`、`models` 四个命令基本把「这台机器能跑什么、现在跑了多少」回答清楚了。
+
+不适合的场景也说清楚：模型生态比 llama.cpp 窄（它只服务自己验证过的 checkpoint 清单）；27B 档并发扩展差，多人共享要慎重；版本迭代很快（0.6 时代还是 Python 引擎，文档里 Python 和原生两套口径并存），照抄旧教程容易对不上。
+
+我的使用建议：如果你有一台 32GB 以上的 Apple Silicon，想要一个给编码智能体、内部工具供数的本地推理服务，TensorFold 现在的完成度已经够格进你的工具箱；2B 档做常驻路由和格式化，27B 档做单人深度任务，这个组合在 48GB 机器上刚刚好。
