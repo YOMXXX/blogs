@@ -4,9 +4,10 @@ import BaseLayout from '../../../layouts/BaseLayout.astro';
 import Header from '../../../components/astro/Header.astro';
 import Footer from '../../../components/astro/Footer.astro';
 import FileList from '../../../components/astro/FileList.astro';
+import { visibleOnly } from '../../../lib/noindex';
 
 export async function getStaticPaths() {
-  const all = await getCollection('posts', ({ data }) => !data.draft);
+  const all = visibleOnly(await getCollection('posts', ({ data }) => !data.draft));
   const tags = new Set<string>();
   for (const p of all) {
     for (const t of p.data.tags) tags.add(t);

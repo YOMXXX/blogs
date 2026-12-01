@@ -19,6 +19,7 @@ import Dossier from './templates/Dossier.astro';
 import Digest from './templates/Digest.astro';
 import { resolveTemplate } from '../lib/templates';
 import type { TemplateKey } from '../lib/templates';
+import { isNoindex } from '../lib/noindex';
 
 interface Props {
   frontmatter: {
@@ -45,10 +46,14 @@ interface Props {
     body: string;
   }>;
   slug: string;
+  noindex?: boolean;
 }
 
-const { frontmatter, body, headings, related, slug } = Astro.props;
+const { frontmatter, body, headings, related: relatedAll, slug, noindex = false } = Astro.props;
 const fm = frontmatter;
+
+// noindex 文章不再出现在「相关推荐」里，避免把降权页面推给爬虫和读者
+const related = relatedAll.filter((r) => !isNoindex(r.slug));
 
 const siteUrl = Astro.site?.toString().replace(/\/$/, '') ?? '';
 const articleSchema = buildArticleSchema({
@@ -77,7 +82,14 @@ const Template = TEMPLATE_COMPONENTS[resolveTemplate(fm.template)];
 const templateProps = { frontmatter: fm, headings, slug, tagColor, columnLabel, dateStr, readingTimeStr };
 ---
 
-<BaseLayout title={fm.title} description={fm.description} ogImage={`/og/${slug}.png`} ogType="article">
+<BaseLayout
+  title={fm.title}
+  description={fm.description}
+  ogImage={`/og/${slug}.png`}
+  ogType="article"
+  noindex={noindex}
+  noindexFollow={noindex}
+>
   <JsonLd schema={[articleSchema, breadcrumbSchema]} />
   <ProgressBar client:idle />
   <Header />

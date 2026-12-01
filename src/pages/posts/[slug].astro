@@ -2,6 +2,7 @@
 import { getCollection } from 'astro:content';
 import PostLayout from '../../layouts/PostLayout.astro';
 import { getRelated } from '../../lib/getRelated';
+import { isNoindex } from '../../lib/noindex';
 
 export async function getStaticPaths() {
   const posts = await getCollection('posts', ({ data }) => !data.draft);
@@ -28,6 +29,7 @@ const related = relatedRaw.map((r) => ({
   headings={headings}
   related={related}
   slug={post.slug}
+  noindex={isNoindex(post.slug)}
 >
   <Content />
 </PostLayout>

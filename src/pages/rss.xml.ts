@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { getCollection } from 'astro:content';
 import { collectFeedItems } from '../lib/seo';
+import { visibleOnly } from '../lib/noindex';
 
 function escapeXml(s: string): string {
   return s
@@ -13,7 +14,7 @@ function escapeXml(s: string): string {
 
 export const GET: APIRoute = async ({ site }) => {
   const baseUrl = site?.toString().replace(/\/$/, '') ?? '';
-  const all = await getCollection('posts');
+  const all = visibleOnly(await getCollection('posts'));
   const items = collectFeedItems(all);
 
   const itemsXml = items

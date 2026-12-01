@@ -5,13 +5,18 @@ import Header from '../components/astro/Header.astro';
 import Footer from '../components/astro/Footer.astro';
 import Hero from '../components/astro/Hero.astro';
 import EditorPicks from '../components/astro/EditorPicks.astro';
+import OpenSource from '../components/astro/OpenSource.astro';
 import ColumnSection from '../components/astro/ColumnSection.astro';
 import Newsletter from '../components/astro/Newsletter.astro';
 import AdSlot from '../components/astro/AdSlot.astro';
 import { readingTime } from '../lib/readingTime';
+import { visibleOnly } from '../lib/noindex';
 
-const allPosts = (await getCollection('posts', ({ data }) => !data.draft))
-  .sort((a, b) => b.data.pubDate.getTime() - a.data.pubDate.getTime());
+const allPosts = visibleOnly(
+  (await getCollection('posts', ({ data }) => !data.draft)).sort(
+    (a, b) => b.data.pubDate.getTime() - a.data.pubDate.getTime(),
+  ),
+);
 
 const featured = allPosts.find((p) => p.data.featured) ?? allPosts[0];
 const editorPicks = allPosts
@@ -78,6 +83,8 @@ const columnPostsMap = Object.fromEntries(
     <AdSlot position="home-after-hero" slot="1099362231" format="horizontal" />
 
     {editorPicks.length > 0 && <EditorPicks picks={editorPicks} />}
+
+    <OpenSource />
 
     {
       COLUMNS.map((col) => {

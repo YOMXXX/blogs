@@ -21,9 +21,18 @@ interface Props {
   ogImage?: string;
   ogType?: string;
   noindex?: boolean;
+  /** noindex 页面是否仍传递站内链接权重，列表降权用 follow，纯错误页用 nofollow */
+  noindexFollow?: boolean;
 }
 
-const { title, description, ogImage, ogType = 'website', noindex = false } = Astro.props;
+const {
+  title,
+  description,
+  ogImage,
+  ogType = 'website',
+  noindex = false,
+  noindexFollow = false,
+} = Astro.props;
 const ogImageURL = ogImage ? new URL(ogImage, Astro.site).href : null;
 const cleanPath = Astro.url.pathname.replace(/\.html$/, '').replace(/\/index$/, '/') || '/';
 const canonicalURL = new URL(cleanPath, Astro.site).href;
@@ -38,7 +47,9 @@ const fullTitle = title.includes('YOMXXX') ? title : `${title} · YOMXXX`;
     <title>{fullTitle}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonicalURL} />
-    {noindex && <meta name="robots" content="noindex, nofollow" />}
+    {noindex && (
+      <meta name="robots" content={noindexFollow ? 'noindex, follow' : 'noindex, nofollow'} />
+    )}
 
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="manifest" href="/manifest.webmanifest" />

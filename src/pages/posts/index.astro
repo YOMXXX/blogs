@@ -5,6 +5,7 @@ import Header from '../../components/astro/Header.astro';
 import Footer from '../../components/astro/Footer.astro';
 import FileList from '../../components/astro/FileList.astro';
 import { COLUMN_LABELS } from '../../content/config';
+import { visibleOnly } from '../../lib/noindex';
 
 const COLUMNS = ['workshop', 'long-form', 'paper', 'tools', 'weekly'] as const;
 type Col = (typeof COLUMNS)[number];
@@ -13,8 +14,11 @@ const url = new URL(Astro.request.url);
 const colParam = url.searchParams.get('column');
 const activeCol: Col | 'all' = COLUMNS.includes(colParam as Col) ? (colParam as Col) : 'all';
 
-const allPosts = (await getCollection('posts', ({ data }) => !data.draft))
-  .sort((a, b) => b.data.pubDate.getTime() - a.data.pubDate.getTime());
+const allPosts = visibleOnly(
+  (await getCollection('posts', ({ data }) => !data.draft)).sort(
+    (a, b) => b.data.pubDate.getTime() - a.data.pubDate.getTime(),
+  ),
+);
 
 const filtered = activeCol === 'all'
   ? allPosts

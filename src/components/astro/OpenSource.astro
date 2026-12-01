@@ -1,0 +1,214 @@
+---
+/**
+ * 首页原创开源项目区块。
+ *
+ * 目的：AdSense「低价值内容」判定的核心是站点缺乏「实质性独特价值」。
+ * 一手可验证的原创代码是最硬的 E-E-A-T 证据，必须出现在首页首屏下方，
+ * 而不是藏在 about 页的一句话里。
+ *
+ * 数据来源：GitHub API — /users/YOMXXX/repos（2026-12-01 拉取）
+ * 更新方式：手动同步 star 数与描述，或重跑下方注释里的命令。
+ *   curl -s "https://api.github.com/users/YOMXXX/repos?per_page=100" \
+ *     | python3 -c "import json,sys; [print(r['name'], r['stargazers_count']) for r in json.load(sys.stdin)]"
+ */
+
+interface Repo {
+  name: string;
+  url: string;
+  lang: string;
+  stars: number;
+  license: string;
+  desc: string;
+  accent: 'green' | 'amber' | 'cyan' | 'purple';
+}
+
+const repos: Repo[] = [
+  {
+    name: 'McOptima',
+    url: 'https://github.com/YOMXXX/McOptima',
+    lang: 'Python',
+    stars: 55,
+    license: 'MIT',
+    desc: 'Multi-constraint 0/1 knapsack over the McDonald’s menu — an ops-research answer to “what should I actually order”.',
+    accent: 'amber',
+  },
+  {
+    name: 'argus',
+    url: 'https://github.com/YOMXXX/argus',
+    lang: 'Rust',
+    stars: 0,
+    license: 'Apache-2.0',
+    desc: 'A coding agent that has to prove it works: verification gate, on-repo eval, time-travel debugging, cost-aware routing.',
+    accent: 'green',
+  },
+  {
+    name: 'agent-flight-recorder',
+    url: 'https://github.com/YOMXXX/agent-flight-recorder',
+    lang: 'Rust',
+    stars: 0,
+    license: 'MIT',
+    desc: 'Agent-agnostic flight recorder and compare harness for Codex and Claude Code — replay what an agent actually did.',
+    accent: 'purple',
+  },
+  {
+    name: 'agent-readiness',
+    url: 'https://github.com/YOMXXX/agent-readiness',
+    lang: 'TypeScript',
+    stars: 0,
+    license: 'MIT',
+    desc: 'Zero-dependency CLI that scans a repo and scores an AI agent’s production-readiness in 60 seconds.',
+    accent: 'cyan',
+  },
+];
+
+const totalStars = repos.reduce((n, r) => n + r.stars, 0);
+---
+
+<section class="oss">
+  <div class="oss-h">
+    <span class="name">// opensource.json</span>
+    <span class="meta">{repos.length} repos · {totalStars} ★ · MIT / Apache-2.0</span>
+    <a href="https://github.com/YOMXXX" class="more" target="_blank" rel="noopener noreferrer">
+      github.com/YOMXXX ›
+    </a>
+  </div>
+
+  <p class="oss-lead">
+    Everything published here starts as something I had to run. These are the tools that came out of it —
+    readable source, no closed benchmarks.
+  </p>
+
+  <div class="oss-grid">
+    {
+      repos.map((r) => (
+        <a class="repo" href={r.url} target="_blank" rel="noopener noreferrer">
+          <div class="repo-top">
+            <span class="repo-name">{r.name}</span>
+            {r.stars > 0 && <span class="repo-stars">{r.stars} ★</span>}
+          </div>
+          <p class="repo-desc">{r.desc}</p>
+          <div class="repo-foot">
+            <span class={`dot dot-${r.accent}`} />
+            <span class="lang">{r.lang}</span>
+            <span class="sep">·</span>
+            <span class="lic">{r.license}</span>
+            <span class="arrow">→</span>
+          </div>
+        </a>
+      ))
+    }
+  </div>
+</section>
+
+<style>
+  .oss {
+    margin: 0 0 26px;
+  }
+  .oss-h {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    border-bottom: 1px solid var(--color-border-subtle);
+    padding-bottom: 6px;
+    margin-bottom: 10px;
+  }
+  .oss-h .name {
+    color: var(--color-accent-green);
+    font-weight: 600;
+  }
+  .oss-h .meta {
+    color: var(--color-text-faint);
+    font-size: 11px;
+    flex: 1;
+    text-align: center;
+  }
+  .oss-h .more {
+    color: var(--color-accent-amber);
+    font-size: 11px;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .oss-h .more:hover {
+    text-decoration: underline;
+  }
+  .oss-lead {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.65;
+    color: var(--color-text-muted);
+    margin: 0 0 12px;
+  }
+  .oss-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+  .repo {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 13px;
+    border: 1px solid var(--color-border-subtle);
+    border-radius: 6px;
+    background: var(--color-bg-surface);
+    text-decoration: none;
+    transition: border-color 0.15s, transform 0.15s;
+  }
+  .repo:hover {
+    border-color: var(--color-border-strong);
+    transform: translateY(-1px);
+  }
+  .repo-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .repo-name {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--color-text-primary);
+  }
+  .repo-stars {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--color-accent-yellow);
+    white-space: nowrap;
+  }
+  .repo-desc {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.6;
+    color: var(--color-text-muted);
+    margin: 0;
+    flex: 1;
+  }
+  .repo-foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--color-text-faint);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+  }
+  .dot-green { background: var(--color-accent-green); }
+  .dot-amber { background: var(--color-accent-amber); }
+  .dot-cyan { background: var(--color-accent-cyan); }
+  .dot-purple { background: var(--color-accent-purple); }
+  .sep { color: var(--color-border-strong); }
+  .arrow { margin-left: auto; color: var(--color-accent-green); }
+  @media (max-width: 640px) {
+    .oss-grid { grid-template-columns: 1fr; }
+    .oss-h .meta { display: none; }
+  }
+</style>

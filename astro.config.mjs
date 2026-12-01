@@ -5,7 +5,13 @@ import sitemap from '@astrojs/sitemap';
 import tailwindcss from '@tailwindcss/vite';
 import AstroPWA from '@vite-pwa/astro';
 import rehypeExternalLinks from 'rehype-external-links';
+import { readFileSync } from 'node:fs';
 const SITE = 'https://yomxxx.com';
+
+// noindex 名单（由 scripts/score-posts.py 生成）：这些页面不进 sitemap
+const NOINDEX = new Set(
+  JSON.parse(readFileSync(new URL('./src/data/noindex.json', import.meta.url), 'utf-8')).noindex,
+);
 
 export default defineConfig({
   site: SITE,
@@ -60,10 +66,12 @@ export default defineConfig({
     sitemap({
       changefreq: 'weekly',
       priority: 0.7,
-      filter: (page) =>
-        !page.includes('/404') &&
-        !page.includes('/tag/') &&
-        !page.includes('/year/'),
+      filter: (page) => {
+        if (page.includes('/404') || page.includes('/tag/') || page.includes('/year/')) return false;
+        const m = page.match(/\/posts\/([^/]+)\/?$/);
+        if (m && NOINDEX.has(decodeURIComponent(m[1]))) return false;
+        return true;
+      },
       serialize(item) {
         const isPostDetail = /\/posts\/[^/]+$/.test(item.url) && !item.url.endsWith('/posts');
         const isHome = item.url === SITE || item.url === `${SITE}/`;

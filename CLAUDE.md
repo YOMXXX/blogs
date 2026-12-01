@@ -147,6 +147,19 @@ FAQ 中的 `<` 不需要转义（YAML frontmatter 由 YAML 解析器处理，不
 - Article Schema 必须包含 `publisher` 字段
 - 不得声明不存在的 SearchAction 端点
 
+### 存量文章 noindex（AdSense 整改机制）
+
+2026-11 起本站保留**核心精选集**对外索引，其余页面 noindex。根因是 2026-05 ~ 10 期间每天 3-5 篇的批量产出（537 篇共用 5 套模板），被 AdSense 判定为「低价值内容」。
+
+- 清单单一事实源：`src/data/noindex.json`，**不要手改**，由 `scripts/score-posts.py` 生成
+- 生效路径：文章页 `<meta name="robots" content="noindex, follow">`、sitemap 过滤、
+  `/posts` 列表 / 首页 / tag / year 页 / 相关推荐 / RSS / Atom / feed.json / llms.txt 全部排除
+- noindex 页面保持 200 可访问，**不删除、不 404**，避免产生死链
+- 重新生成（改配额力度用 `--scale 1.5` 更保守、`0.7` 更激进）：
+  `python3 scripts/score-posts.py --out src/data/noindex.json`
+- 新增文章默认可见，无需改动清单；重跑脚本时 2026-10-21 之后发布的文章会被强制保留
+- 发布后检查：`dist/sitemap-0.xml` 的 URL 数应 ≈ 保留集数量 + 10 个静态页
+
 ### 样式
 
 - 颜色值使用 `tokens.css` 中定义的 CSS 变量，禁止硬编码 hex
