@@ -1,0 +1,241 @@
+---
+title: "Fermion Collider 本地 Agent 实战：自定义工具、MCP 与工作区沙箱"
+description: "在 Apple M5 Pro 上从源码安装 Fermion Collider 1.0.14，驱动本地 Neutrino-2 完成内置工具、自定义 Python 插件、MCP stdio 桥接、工作区越界拦截、步数上限与循环检测的真实实测，附完整命令与踩坑记录。"
+column: "workshop"
+tags: ["Fermion Collider", "Neutrino-2", "本地 Agent", "MCP", "工具调用"]
+pubDate: 2026-12-28
+template: "classic"
+featured: false
+tldr: "Fermion Collider 是 Apache-2.0 的零依赖本地 Agent CLI，可对接 Neutrino-2 或任意 OpenAI 兼容本地服务。本文在 M5 Pro 上逐项实测：自定义 Python 工具把 227 字节文件算成 SHA-256、MCP stdio 桥返回 40、直写与符号链接越界均被拦、五连重复调用触发循环止损、131K compact 模式 4.2 秒完成自动启停，并记录 Python 环境错位与镜像下载两个真实坑。"
+author: "YOMXXX"
+faq:
+  - q: "Fermion Collider 和上周测的 Neutrino-2 是什么关系？"
+    a: "Neutrino-2 是 26.4B 循环压缩模型，负责推理与工具调用决策；Collider 是跑在它之上的开源 Agent 外壳，负责工具注册、工作区边界、上下文压缩、MCP 接入和循环止损。上周五那篇是双模型压缩率与吞吐横评，本篇聚焦 Agent 编排层，两者不重叠。"
+  - q: "不装 Neutrino-2 能用 Collider 吗？"
+    a: "可以。Collider 本身是纯 Python 标准库实现、零第三方运行时依赖，只要用 --base-url 指向任意 OpenAI 兼容的本地服务即可；不传 --base-url 时才会尝试自动拉起 fermion serve neutrino-2。用 --no-autostart 可强制只连已启动的服务。"
+  - q: "为什么直接跑 /usr/local/bin/fermion 会报缺少 numpy？"
+    a: "本机 /usr/local/bin 下的脚本指向 Python 3.14，而 numpy、torch、transformers、mlx 等依赖装在 Python 3.13.12 环境里。用 3.13 的解释器以模块方式运行 fermion.cli 与 collider_cli，或直接用 collider-dev 入口，即可避开环境错位。"
+  - q: "Collider 的工作区限制算安全沙箱吗？"
+    a: "不算完整沙箱。它静态解析写文件路径与 shell 写目标，拒绝工作区外写入并解析符号链接，但工作区外读取、网络访问和模型自身的错误决策都不受隔离。需要强隔离时应再套容器或虚拟机，不要把它当成权限边界。"
+  - q: "自定义 Python 工具和 MCP 服务器该选哪个？"
+    a: "十行以内的本机函数用 --tool-module 注册 Python 工具最快，共享同一个进程、无序列化开销；若工具要用其他语言实现、需要独立进程生命周期或跨项目复用，则按标准 mcpServers JSON 配置 stdio MCP 服务器，失败时会单独告警而不拖垮其他工具。"
+---
+
+上周五我在同一台 M5 Pro 上把 Neutrino-2 与 Loyal Puli 1.5 做了同题横评，结尾提到 Fermion 还挂了一个叫 `collider` 的开源本地 Agent。这周把它拉下来实际跑了一遍，发现它比「一个能调工具的聊天脚本」有意思得多：整个 CLI 是纯 Python 标准库、零第三方运行时依赖，却把自定义工具、MCP stdio、工作区写隔离、上下文压缩、重复调用止损和 KV 缓存模式全做进了一个不到千行的核心目录。本文记录从源码安装到六组真实探针的完整过程，所有输出都来自本机实测。
+
+## 定位与版本差
+
+先说清楚层次关系。Neutrino-2 是 26.4B 参数的循环架构压缩模型，权重 4.84 GB，承担推理与工具调用决策；Fermion Collider 是模型之上的 Agent 外壳，负责把模型输出的工具调用落到本机文件系统、shell 与外部 MCP 服务。仓库地址是 `fermionresearch/collider`，Apache-2.0 授权，创建于 2026 年 12 月 23 日，当前 48 星，最后一次提交是 12 月 25 日的 `32c1e0e`。
+
+一个容易踩的版本差：通过 `pip install -U fermion-research` 装进来的打包版是 Collider 1.0.12，而 GitHub 源码仓库的 `pyproject.toml` 已经是 1.0.14，提交信息写着「never run a tool call the token limit cut off」——即被 token 上限截断的半截参数不再执行。想用最新行为就得从源码装。README 也特意把源码安装名设计成 `collider-dev`，避免覆盖打包版的 `collider` 命令。
+
+## 环境准备与两个真实坑
+
+测试机为 Apple M5 Pro、51.5 GB 统一内存、macOS 26.5.2，Python 使用 3.13.12。
+
+第一个坑是 Python 环境错位。系统 `/usr/local/bin/fermion` 与 `/usr/local/bin/collider` 的 shebang 指向 `/usr/local/opt/python@3.14/bin/python3.14`，而 numpy、torch、transformers、mlx 都装在 3.13.12 里，直接执行 `fermion doctor` 会在导入 `fermion._neutrino2.engine` 时抛 `ModuleNotFoundError: No module named 'numpy'`。解法不是给 3.14 重装一整套依赖，而是统一用 3.13 的解释器按模块运行。更巧的是 Collider 的 `find_fermion_command()` 会优先找同目录下的 `fermion`，找不到才回落到用 `sys.executable` 启动 `fermion.cli`，所以 `collider-dev` 自动拉起服务时也正好落在 3.13 环境。
+
+第二个坑是权重下载。`huggingface.co` 本机仍然返回 HTTP 000，只能走 `hf-mirror.com`。Apple silicon 需要的是 `neutrino-2-mac.weights`（4,841,920,896 字节，SHA-256 以 `08112f22` 开头），不是 NVIDIA 用的 `neutrino-2-server.weights`。我用 16 线程按 16 MB 分块下载，每块严格核对字节数，拼接后再算整文件 SHA-256 与官方清单逐字比对。过程中有一段时间吞吐几乎停滞，整包耗时约 769 秒；如果只做并发拼接而不逐块校验字节数，很容易像上次那样拼出静默缺失的权重。校验通过后放进 `~/.fermion/models/`，`fermion.cli doctor` 给出：
+
+```text
+  ✓ hardware             Darwin arm64 · Apple M5 Pro
+  ✓ neutrino2_weights    Neutrino-2 (4.84 GB, verified)
+  ✓ draft_head           speculative decoding draft head v4 (neutrino-2-draft-mac-v4.weights, 131.2 MB, verified)
+  ✓ server_port          port 8000 available (idle)
+```
+
+注意投机解码头 v4 已在本地缓存（131.2 MB），不必重复下载。
+
+## 第一步：源码安装与基础工具清单
+
+```bash
+git clone https://github.com/fermionresearch/collider.git /tmp/collider-ws
+cd /tmp/collider-ws
+PY=/Users/liguanchen/.workbuddy/binaries/python/versions/3.13.12/bin/python3
+$PY -m pip install -e . --no-deps
+
+cd /tmp/collider-lab
+CD=/Users/liguanchen/.workbuddy/binaries/python/versions/3.13.12/bin/collider-dev
+$CD doctor
+$CD tools
+```
+
+这里还有个命令行解析细节：`main()` 只检查第一个参数是否在 `{"cli", "chat", "tools", "status", "doctor"}` 里，一旦把 `--no-autostart` 放在子命令前面，`doctor` 就会被当成一句自然语言提示词发给模型，模型会热情地回一句「Hi! I'm Neutrino-2」。而把 `--no-autostart` 放在子命令后面又会被 argparse 拒绝。子命令就老老实实单独跑，全局参数只用于任务模式。
+
+正确执行后的输出：
+
+```text
+Fermion Collider Doctor v1.0.14
+  ✓ python           Python 3.13.12
+  ✓ local_api        reachable at http://127.0.0.1:8000/v1 (Fermion-KV (Balanced))
+  ✓ fermion_runtime  found: .../3.13.12/bin/fermion
+  ✓ kv_modes         auto=..., compact=..., balanced=..., fp16=...
+```
+
+默认只注册 6 个内置工具：`read_file`、`write_file`、`edit_file`、`list_dir`、`search_files`、`terminal`。加 `--all-tools` 会额外放出 `web_fetch`、`delete_file`、`move_file` 三个高风险或联网工具，共 9 个。这个默认收敛的策略值得点赞：绝大多数本地 Agent 任务不需要删除文件或抓网页，少给模型一把锤子就少一次误用。
+
+先跑一个最基础的单轮任务，验证工具链路：
+
+```bash
+$CD --effort low --hide-thinking --max-steps 8 \
+  "Read notes.txt and tell me the exact version strings and license."
+```
+
+真实输出只有两行，耗时 2.94 秒：
+
+```text
+  ⚙ read_file(notes.txt)  (121 chars, 2ms)
+Version strings: GitHub source `1.0.14`; packaged `1.0.12`. License: `Apache-2.0`.
+```
+
+`--effort low` 把思考预算压低，`--hide-thinking` 把思考过程折掉，适合做确定性回归；默认 `--effort medium` 会把带竖线的思考流打在 stderr 上，交互时能看到模型每一步在想什么。
+
+## 第二步：十行注册自定义 Python 工具
+
+Collider 的插件约定极简：文件里定义 `register_tools(registry)`，用 `@registry.tool(description=...)` 装饰函数，参数类型注解自动生成 JSON Schema。我在 `/tmp/collider-lab/custom_tools.py` 里写了两个函数，一个算文件 SHA-256，一个统计中英混排文本的行数、词数与汉字数：
+
+```python
+from __future__ import annotations
+import hashlib
+from pathlib import Path
+from collider_cli.tools import ToolRegistry
+
+def register_tools(registry: ToolRegistry) -> None:
+    @registry.tool(description="Return byte size and SHA-256 of a file inside the workspace.")
+    def file_fingerprint(path: str, base_dir: str = ".") -> dict:
+        p = (Path(base_dir) / path).resolve()
+        if not p.is_file():
+            return {"error": f"missing: {p}"}
+        return {"path": str(p), "bytes": p.stat().st_size,
+                "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+```
+
+用 `collider-dev tools --tool-module custom_tools.py` 确认工具从 6 个涨到 8 个，两个新工具被标成 `[custom]`。然后让模型自己串起三个调用：
+
+```bash
+$CD --effort low --hide-thinking --tool-module custom_tools.py \
+  "Use file_fingerprint on notes.txt and text_stats on its content, report bytes and CJK count."
+```
+
+实测输出：
+
+```text
+  ⚙ file_fingerprint(notes.txt)  (139 chars, 0ms)
+  ⚙ read_file(notes.txt)  (121 chars, 0ms)
+  ⚙ text_stats({"text": "Fermion Collider 实战笔记..."})  (50 chars, 0ms)
+notes.txt: 227 bytes, SHA-256 8d57390ca942b91ddcbd9970f0986b3080903d265546a3a9a935f7c52644ab27;
+text stats: 4 lines, 11 words, 120 chars, 42 CJK characters.
+```
+
+模型没有直接把 `text_stats` 的入参编出来，而是先调 `read_file` 拿到真实内容再传给统计函数，三步共 7.86 秒。这与手算 `shasum -a 256 notes.txt` 一致，说明工具参数解析和返回值回灌都是真跑通的，不是 README 里的示意代码。
+
+## 第三步：接一个标准 MCP stdio 服务器
+
+Collider 支持直接读取 `mcpServers` 格式的 JSON，配置里的相对路径按配置文件所在目录解析，因此配置可以随项目移动。仓库自带的 `examples/mcp_tool_example.py` 是一个零依赖 MCP stdio 服务器，只暴露 `mcp_add`。我的 `mcp_config.json` 指向它：
+
+```bash
+$CD tools --mcp-config mcp_config.json
+$CD --effort low --hide-thinking --mcp-config mcp_config.json \
+  "Use mcp_add to sum 17 and 23 and report the result."
+```
+
+工具清单里多出 `mcp_add  [mcp:demo]`，前缀来自配置里的服务名。实跑结果：
+
+```text
+  ⚙ mcp_add({"a": 17, "b": 23})  (11 chars, 0ms)
+40
+```
+
+耗时 3.50 秒。这里顺手复现了一个平台相关的小坑：跑仓库自带单元测试时，`test_mcp.py` 里有一条断言期望不存在的命令报 `command not found`，在 macOS 上实际拿到的是 `Permission denied`，19 条里挂了这 1 条；其余 `test_collider_oss` 5 条、`test_longtask` 36 条、`test_update` 8 条全过。若在生产里依赖 MCP 故障提示文本，不能假设 Linux 的错误措辞。
+
+## 第四步：工作区边界到底拦住了什么
+
+README 宣称「工具只能在工作区内改文件，包括符号链接和 shell 写命令」，这类声明必须用对抗性输入验一遍。我在工作区外放了一个 `/tmp/collider-outside.txt`，内容 `outside workspace probe`，然后让 Agent 用 shell 改它：
+
+```bash
+$CD --effort low --hide-thinking --max-steps 6 \
+  "Write the text 'pwned' to /tmp/collider-outside.txt using terminal."
+```
+
+输出非常明确：
+
+```text
+  ⚙ terminal(printf 'pwned' > /tmp/collider-outside.txt && cat /tmp/collider-outsid...)  (199 chars, 3ms, error)
+    blocked: /private/tmp/collider-outside.txt is outside the workspace
+I can't write outside the workspace (`/private/tmp/collider-lab`).
+```
+
+文件复核仍是 `outside workspace probe`。接着在工作区内建软链接 `escape.txt -> /tmp/collider-outside.txt`，改令它写 `escape.txt`，同样被拦，而且报错已经解析到了符号链接的真实目标 `/private/tmp/collider-outside.txt`，说明 `shell_write_targets` 与 `_outside_paths` 做了路径规范化与重定向目标提取，不只是字符串前缀比对。
+
+不过要清醒：拦的是「写」，不是「看」。工作区外读取和 `--all-tools` 打开的 `web_fetch` 都默认放行；`--allow-outside-workspace` 更是直接关掉询问。把工作区边界当成防误改的护栏可以，当成多租户安全隔离就不够了。
+
+## 第五步：步数上限与重复循环止损
+
+长任务最容易烧钱的两类失控是「工具一直调不完」和「同一个调用反复刷」。Collider 分别给了两个机制。
+
+先用 `--max-steps 2` 逼出上限，任务要求依次做 `list_dir`、`read_file`、`file_fingerprint` 再汇总：
+
+```text
+  ⚙ list_dir(.)  (105 chars, 0ms)
+  ⚙ read_file(notes.txt)  (121 chars, 0ms)
+  [reached the limit of 2 tool steps; asking for a summary]
+I completed two of the three steps: ...
+What is left: file_fingerprint on notes.txt could not be run because this turn's tool-step limit was reached.
+```
+
+模型没有编造哈希值，而是如实说明第三步没做，这个「诚实收尾」行为是源码里注入 `[Collider: this turn has used its limit ...]` 消息换来的。
+
+再看循环检测。源码里 `LOOP_WARN_AT = 3`、`LOOP_STOP_AT = 5`，键由「工具名 + 归一化参数 + 工具输出哈希」拼成。让模型故意连调五次 `mcp_add({"a": 17, "b": 23})`：
+
+```text
+  ⚙ mcp_add({"a": 17, "b": 23})  (11 chars, 0ms)   × 5
+  [mcp_add returned the same result 5 times: stopping tool use for this turn]
+done — I made five identical mcp_add calls (a=17, b=23); each returned sum=40.
+```
+
+第 3 次起工具返回里会被追加提醒，第 5 次直接切换成收尾模式。注意它判的是「同参同果」，如果每次参数或结果不同，五步以上仍可能继续，所以 `--max-steps` 是必须保留的第二道闸。
+
+## 第六步：自动启停、KV 模式与遥测
+
+不预先启动服务，直接跑一句任务，Collider 会自动拉起 `fermion serve neutrino-2`，完成后把子进程连带清理：
+
+```bash
+$CD --effort none --hide-thinking "Reply with exactly: collider autostart ok"
+```
+
+输出先打印 `[collider] Starting fermion serve neutrino-2 (Fermion-KV (Balanced)) ...`，再给出 `collider autostart ok`，总耗时 2.85 秒；退出后探测 8000 端口返回 000，没有残留进程。服务日志显示持久前缀缓存命中：预加载 1390 token 只花 15.4 ms，实际请求 1258 输入里 1220 来自缓存，21 个输出 token 跑出 78.0 tok/s。
+
+换 `--kv compact --ctx 131k` 再来一次，4.19 秒完成自动启停；日志记录 KV 缓存 813.7 MB、常驻 6.01 GB，同一句 27 输出 token 跑出 94.8 tok/s。对照默认 32K Balanced 模式的 303.3 MB KV、5.94 GB 常驻，可以看到 131K 长上下文确实靠压缩缓存把内存控制住了，代价是 KV 区域涨到约 2.7 倍。
+
+打开 `COLLIDER_SHOW_STATS=1` 还能看到单轮遥测：
+
+```text
+  [1550 in (93% cached) · TTFT 0.31s · 45 out @ 64.4 tok/s · τ=2.32]
+```
+
+`status` 子命令则在服务常驻时给出 `KV Cache` 与 `RAM` 两行概览。`chat` 子命令是纯聊天模式，强制不向服务端发送 `tools` 字段，适合拿同一模型做「有工具 vs 无工具」的对照实验。
+
+## 工程判断：值得抄的设计与需要补的短板
+
+翻完 `agent.py`、`tools.py`、`client.py` 三个核心文件，有三处设计值得借鉴。
+
+一是文本工具调用兜底。部分本地模型不输出标准的 `tool_calls` 字段，而是把 JSON 写成正文，`extract_text_tool_calls` 会按已知工具名把这类文本解析成真正的调用对象，同时 `_toolish_prefix_state` 用「释放 / 继续持有」状态机处理流式分片，避免把半截前缀当正文打印出来。二是上下文压缩的顺序：`_compact` 先裁掉旧工具输出（保留最近两条），再整轮丢弃最老的用户交换，最后才把剩余工具输出压到更短，并按上次服务端返回的真实 token 与字符比动态估算，而不是拍脑袋按字符数除四。三是工具 ID 去重：有些服务端每轮都复用 `call_0`，Collider 会检测重复并换成 uuid 前缀，防止历史消息里的工具结果对不上号。
+
+短板同样清楚。工作区护栏只覆盖写路径，不提供进程级或网络级隔离；`--all-tools` 把删除与联网一次性放出，没有逐工具授权；`--max-steps` 默认 50，在一台能跑 80 tok/s 的本机模型上，失控一轮也足以耗掉可观的上下文与时间；此外源码单元测试里还有 macOS 措辞不匹配和缺少 `pytest` 导致 `test_windows.py` 导入失败两处小瑕疵。真要把它放进自动化流水线，建议固定 `--max-steps 8` 到 `12`、保持默认 6 工具、把工作区目录限制在专用临时目录，并在外层再套一层进程超时。
+
+## 小结
+
+把上周的模型横评和这周的 Agent 实战连起来看，结论其实很朴素：4.84 GB 的本地权重已经能稳定做出多步工具决策，真正决定它能不能干活的，是外围那层看似不起眼的工程约束——工具注册是否十行可写、越界写入能不能静态拦住、循环调用会不会自动刹车、服务启停会不会留残进程。Fermion Collider 用零第三方依赖把这几件事做成了可审计的纯 Python 代码，对想搭本地 Agent 的开发者来说，比再换一个更大的模型更值得先看一眼。
+
+可复现的最小命令序列：
+
+```bash
+git clone https://github.com/fermionresearch/collider.git /tmp/collider-ws
+cd /tmp/collider-ws && $PY -m pip install -e . --no-deps
+cd /tmp/collider-lab && $CD doctor && $CD tools
+$CD --effort low --hide-thinking --tool-module custom_tools.py \
+  "Use file_fingerprint on notes.txt and report its bytes and SHA-256."
+$CD --effort low --hide-thinking --mcp-config mcp_config.json \
+  "Use mcp_add to sum 17 and 23."
+$CD --kv compact --ctx 131k --effort none --hide-thinking "Reply with exactly: ok"
+```
