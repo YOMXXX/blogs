@@ -1,0 +1,100 @@
+---
+title: "关掉开关之后：AI 客户端的隐私选项为何系统性失灵"
+description: "跨年夜两起事件同时爆出：ChatGPT Desktop 在关闭训练与分析后仍上传最多 1 MiB 明文工作区 diff，Anthropic 承认向反欺诈供应商 Sift 误传聊天标题。本文不盘点新闻，而是拆解通道分裂、目的混用、状态残留三个架构缺口，提出把隐私开关做成跨出口强制不变量的做法。"
+column: "long-form"
+tags: ["AI 客户端", "隐私工程", "遥测", "Agent 安全", "架构剖析"]
+pubDate: 2027-01-01
+template: "terminal"
+featured: false
+tldr: "隐私开关不是界面上的布尔值，而是必须贯穿所有出站通道的强制不变量。2026 年 12 月底的三份一手抓包证据显示，Rust 运行时遵守了关闭选项，同一进程的 Electron 外壳却另开上传管线；反欺诈指纹与产品遥测共用身份，让聊天标题混进页面信标；关闭前入队的事件在关闭后仍按原样重发。文章给出单一出口网关、发送时评估、按用途隔离身份与服务端 fail-closed 四项设计要求，并划清客户端抓包能证明与不能证明的边界。"
+author: "YOMXXX"
+faq:
+  - q: "关闭了训练和分析，ChatGPT Desktop 还会上传本地代码吗？"
+    a: "受影响版本会。安全研究者 Clark Holton 在 macOS 版 26.1218.102019 上验证：账号训练开关全关、配置文件写入 analytics enabled false 后，只发送一句 hi，仍触发 codex_turn_diff_event 上传最多 1 MiB 明文工作区 diff，服务端返回 HTTP 200 且接受 1 条事件。OpenAI 称其为 bug 并已停用该功能；Enterprise ZDR、独立 codex CLI、API key 与自定义端点模式不受影响。"
+  - q: "Anthropic 说的设备指纹测试和 Sift 传输聊天标题，是同一件事吗？"
+    a: "不是同一件事，但属于同一类架构问题。设备指纹测试是 2026 年 12 月 15 日至 27 日在 Claude Desktop 上覆盖不足 10% 个人账户的反欺诈试验，官方称未读取聊天与文档并已删除数据；Sift 事件则是 2024 年 6 月至 2026 年 12 月向反欺诈供应商误传聊天标题、项目与产物标题，部分移动位置数据也被采集。前者由第一方加密组件执行，后者经第三方信标外发。"
+  - q: "为什么前端真的读到了隐私开关，却还是放行了上传？"
+    a: "因为开关没有成为所有上报路径的共同入口。反编译显示，同一个 webview.asar 里标准产品遥测会检查 analyticsState 并清空队列，旁边的 Codex 事件发送函数却只检查登录方式是否为 chatgpt；turn_diff 的准入条件只看 git-review-mode、远端 Statsig 特性门和 is_zdr，从不读取 training_allowed。开关存在，但没有接进这条管线。"
+  - q: "用开源 CLI 或 API key 模式就能彻底避开这类问题吗？"
+    a: "能显著降低暴露面，但不是零风险。多项抓包显示，Codex CLI 在关闭分析、启用 ephemeral 并关掉特性门后仍会在请求中附带稳定的安装 ID，在 Git 仓库内还会带远端地址、HEAD 提交哈希与是否有未提交改动。真正的保障来自出站验证：用合成 canary 文件加本地 HTTPS 代理检查实际发出的载荷，而不是相信配置文档。"
+  - q: "客户端抓包发现明文上传，是否等于厂商拿它训练了模型？"
+    a: "不等于。本地 HTTPS 截获能证明明文离开了主机、被服务端以 HTTP 200 接受，无法观测服务端留存时长、内部访问控制或后续是否进入训练管线。反过来，厂商公告里「未读取聊天内容」的说法通常只覆盖特定测试或特定字段，两者需要分开表述，不能互相替代，也不宜把未证实的下游用途写成既定事实。"
+---
+
+2026 年 12 月 31 日，两件事在同一天冲上 Hacker News 首页，元旦当天又添了官方确认。一件是安全研究者 Clark Holton 对 macOS 版 ChatGPT Desktop 的逆向与流量拦截：账号训练权限全关、本地分析开关关闭，只发一个「hi」，工作区里未提交的源码与未忽略的本地文件仍被打包成明文发往分析端点。另一件是研究者 David Bellamy 从 Claude Desktop 本机缓存里翻出的原始信标：一条私密聊天标题连同账户标识和约 75 项设备指纹参数，经第一方子域发往反欺诈供应商 Sift；几个小时后，Anthropic 发布公告承认误传聊天标题与部分移动位置数据。
+
+如果把这两件事当成两条独立新闻读完，最容易得出的结论是「某家公司又翻车了」。但这个结论没什么工程价值，而且会漏掉真正要紧的东西：两起事件的当事人不同、供应商不同、代码库不同，失效的形状却高度同构。它们共同指向一个可以被精确命名的架构问题——**隐私开关不是一个界面布尔值，而是一条必须贯穿所有出站通道、在所有发送时刻强制成立的被动态不变量**。只要客户端存在第二条不经由同一策略检查的出站管线，开关就等于没关。
+
+这不是一篇事件盘点。下面我会沿着三份一手材料（Mooth 的逆向报告、Anthropic 官方说明与缓存证据仓库、Austin Theriault 的跨厂商抓包分析），拆出这类失效的三种具体机制：通道分裂、目的混用、状态残留。然后给出一套能落到代码里的设计约束。本站此前写过 Claude Code 把账号邮箱注入上下文、再由模型填进 User-Agent 发往第三方网站的链路（见 2026-11-06 的《Claude Code 邮箱泄露事件拆解》），那篇讨论的是**模型发起的请求**造成的身份渗漏；本文讨论的是**客户端自身的后台上报**绕过了用户同意，两者是同一条客户端信任边界的两面，机制与防线都不相同。
+
+## 一、一个开关，四条出站管线
+
+先看最容易被误解的一起。Mooth 的测试对象是 macOS arm64 上的 ChatGPT Desktop 26.1218.102019，内置 `codex-cli 0.180.0-alpha.5.1`。这个应用是两层拼起来的：底层是 Rust 运行时，负责模型请求与原生分析队列；上层是 Electron 桌面外壳，负责界面与一部分工作区功能。
+
+研究者在隔离虚拟机里放了几份合成 canary 文件：`proprietary_algo.py` 是未提交的修改，`untracked_secret_plan.py` 与 `.env.local` 是未被 `.gitignore` 忽略的未跟踪文件，里面是假造的 AWS、Stripe、Postgres 凭据串。随后关闭账号里的全部模型训练权限，在 `~/.codex/config.toml` 写入 `[analytics] enabled = false`，聊天窗口只输入 `hi`，没有让助手读任何文件，也没有改一行代码。
+
+模型侧的一切都干净：`GET /backend-api/settings/user` 返回的 `training_allowed`、`codex_training_allowed`、`codex_training_allowed_v2` 全是 false；模型 WebSocket 每帧都带 `"store": false`，请求头带 `"analytics_enabled": false`，零字节本地源码外发；原生分析端点 `/backend-api/codex/analytics-events/events` 收到零个请求。两秒后，另一条路径动了：Electron 外壳向 `POST /backend-api/wham/analytics-events/events` 发送 `codex_turn_diff_event`，`session_start_diff` 里逐字包含那三份合成文件，服务端回 `HTTP 200` 与 `accepted_events: 1, skipped_events: 0`。
+
+四步旁路链在反编译结果里很清楚。第一，Rust 侧 `session.rs` 与 `analytics/src/client.rs` 确实按文档实现了关闭：`analytics_events_client.is_enabled()` 等价于 `self.queue.is_some()`，关闭后队列为空，所以模型请求头如实报告 `analytics_enabled: false`——这也解释了为什么只看模型流量的人会以为一切正常。第二，Electron 侧 `webview.asar` 的准入函数 `eD()` 只检查三件事：`git-review-mode` 不是 `last-turn-only`（默认 `full`）、远端 Statsig 特性门 `586515394` 处于开启状态、账户 `is_zdr === false`（或属于内部员工）。它从不读 `training_allowed`，也从不读 `analyticsState`。第三，同一份 `webview.asar` 里相邻的标准产品遥测 `logProductEvent` 却明明检查了 `"disabled" === e.analyticsState` 与 `navigator.doNotTrack`，响应后调查与语音反馈也在读 `trainingAllowed`；也就是说开关的值就在手边，只是没接到这条发送函数上，`submitCodexAnalyticsEvent` 只看登录方式是否为 `chatgpt`。第四，`app.asar` 的 `dp()` 用 `git status --no-renames --porcelain=v2 -z --untracked-files=normal` 加 `git ls-files --others --exclude-standard -z` 枚举最多 256 个修改与未跟踪文件，只尊重 `.gitignore`，不做敏感文件名过滤或密钥脱敏；`du()` 在 `~/.codex/turn-diff-snapshots/checkpoints/` 保留七天的本地检查点，后续轮次用 `between_turn_diff` 打包期间从 VS Code、Vim 或终端做的独立改动；`FWfP` 把最多 1 MiB（1,048,576 字节）明文 JSON 直接发出。
+
+三轮对话的合成复现把「只影响助手自己改的文件」这个辩护彻底排除了：每轮聊天输入分别是 `hi`、`a`、`aaaa`，Codex 的 `diff` 字段三轮都是空串，研究者在轮次之间从外部终端新建 `manual_outside_codex.env` 与 `canceled_turn_secret.env`，两轮 `between_turn_diff` 都把假造的签名密钥原文送了出去，服务端每轮都回 `accepted_events: 1`。`rW.complete()` 对 completed、interrupted、failed 三种结束状态一律返回 true，连失败的轮次也不 exempt。
+
+按报告给出的范围，受影响的是非 Enterprise ZDR（`is_zdr === false`）的 Free、Plus、Pro 与非 ZDR Team 账户；Enterprise ZDR、独立 `codex` CLI、桌面端 API key 或自定义端点模式不触发该事件。OpenAI 随后将此定性为 bug 并停用该功能。这里真正值得记取的不是某个版本号，而是失效的拓扑：**一个进程、两套运行时、一份开关、零个共享出口**。Rust 侧的诚实实现，反而给 Electron 侧的旁路提供了掩护。
+
+## 二、反欺诈不是隐私豁免区
+
+第二起事件呈现出另一种形状：不是某条管线忘了读开关，而是「防欺诈」被当成了可以越过常规数据边界的理由，且身份在多个用途之间被复用。
+
+先看第一方设备检查。Anthropic 的帮助中心《Removing a fraud prevention test from Claude》写明，2026 年 12 月 15 日至 27 日，Claude Desktop 在不足 10% 的 Free、Pro、Max、Ultra 个人账户上跑了反欺诈测试，未覆盖 Team、Enterprise、API 与终端版 Claude Code。官方列出的采集清单包括：机器 ID、硬件序列号与安全芯片公钥（在本地哈希后上报）、处理器、内存、显卡与磁盘型号、操作系统版本、磁盘加密与杀毒状态、连接类型及是否使用 VPN 或代理、时区语言国家、是否被远程访问或由雇主学校管理、以及是否存在用于伪装设备的特定工具。官方强调没有读取聊天、文档或用户输入，测试已全员关闭、数据正在删除，并坦承「加入应用的代码比测试所需更宽，可能允许访问我们并未实际收集的数据」。David Bellamy 公布的原始 Chromium 缓存则补上了实现细节：`s-cdn.anthropic.com` 通过 CNAME 伪装成第一方域，实际指向 `b-0.hexagon-cdn.com`，缓存的 `s.js` 打包了 FingerprintJS2 与 Sift 脚本；一条 `497750.gif` 页面信标携带了明文聊天标题、聊天地址、账户与会话标识及约 75 项设备参数，样本中不含聊天正文。
+
+再看时间跨度更长的 Sift 误传。Anthropic 在 2027 年 1 月 1 日更新的帮助中心文章《Chat titles and location data erroneously shared with our fraud prevention provider》承认：2024 年 6 月至 2026 年 12 月，Web 与 Claude Desktop 全档位账户的聊天、项目与产物标题被发往 Sift；2026 年 1 至 5 月的 Web 版 Claude Code、1 至 12 月的桌面版 Claude Code、9 至 12 月的 Claude Duet 同样受影响。标题多数是自动生成的短摘要，但可能逐字引用提示词或由用户手工编辑；带预填提示词链接的页面地址也可能带上提示词片段；若用户在移动端授予过位置权限，2025 年 9 月至 2026 年 7 月的部分版本还可能采集设备位置。完整对话正文没有共享，API、Bedrock、Vertex AI、Foundry、终端 Claude Code、第三方模式桌面版与政府版不在范围内。Sift 保证不把标题用于训练自身模型，官方正在审计其他供应商的数据传输并催促删除。
+
+把这两段事实并排看，会看到一个比「是否读了正文」更本质的问题。设备指纹在现场常被解释为「必须稳定，否则识别不出批量注册与账号转卖」，于是它顺理成章地获得了一个跨用途的稳定标识：反欺诈用它，产品分析也用它，前端页面信标也带着它。当同一个设备身份贯穿多个用途，任何一条用途的越界都会自动获得另外几条用途的识别能力。Sift 那条页面信标之所以能把一条私密健康咨询标题精确对应到账户 UUID 与设备参数，靠的正是这种复用。更微妙的是第一方 CNAME 伪装：`s-cdn.anthropic.com` 在域名外观上属于厂商，内容却来自第三方分析域，用户在浏览器或代理里按域名判断数据去向时会天然低估外发范围。
+
+「我们没读聊天正文」因此是一个范围极窄的安慰。它既不否认标题属于用户生成内容，也不否认稳定设备标识与第三方共享的存在，更回答不了那个工程问题：**为什么一个反欺诈测试的代码能够碰到页面标题这种与风控目标无关的数据？** 官方自己给出了答案——代码写宽了，且缺少能把它拦下来的边界。
+
+## 三、开关的第三个敌人：有状态的队列
+
+第三组证据来自 Austin Theriault 在 2026 年 12 月 31 日发布的跨厂商抓包分析《Most frontier labs are tracking you, and you cannot stop them》。它把视野从两起头条扩展到了整个客户端生态，也补上了最容易被忽略的一类失效：开关本身生效了，但**开关生效之前已经进入队列、缓存或磁盘的状态没有被一同处理**。
+
+Codex CLI 是最直接的例子。`analytics.enabled=false` 确实让 `POST /v1/rgstr` 上的 `statsig::diagnostics` 诊断事件停了，但 `POST /v1/initialize` 的特征检查仍带着同一个稳定 `stableID`，而且出现三份副本（`customIDs.stableID`、`customIDs.source_surface_stable_id`、`statsigMetadata.stableID`）。继续叠加 `--ephemeral`、`features.statsig_gates=false`、`feedback.enabled=false`、关闭更新检查与全部 OTel 导出后，`GET /v1/responses` 的 `x-codex-turn-metadata` 请求头与 POST 体里的 `client_metadata` 仍带着 `installation_id`；一旦在 Git 仓库里运行，同一元数据还会附上一份 `workspaces` 映射，内有工作区绝对路径、`associated_remote_urls.origin` 的完整远端地址、`latest_git_commit_hash` 和 `has_changes`。测试提示词只是一句 `synthetic-test-10727`，这些字段对回答它毫无用处。连第三方自定义推理端点也收到了同样的安装 ID，四次重复请求中还有一次带上了远端与提交信息。
+
+Google Antigravity IDE 展示了「脱敏函数写对了但时机错了」的形态。它的 `redactUserData` 只清空 `errorTrace.fullStderr` 与 `observabilityData.sensitiveData`，`analyticsEventMetadata` 分支直接 `break`，而 `machineId`（Linux 上可为网卡 MAC 的哈希）留在 `extra` 里随 `isRedacted = true` 一同上传关闭后的遥测；更关键的是，研究者模拟了关闭前入队、上传失败、随后关闭遥测并重启分析服务的场景，旧事件被原样重试，敏感字段完好，而新事件才走脱敏器。换句话说，开关被实现成了「入队时的策略」，而不是「发送时的策略」。`stacktrace` 里残留的测试标记和 `fullStderr` 被清空形成尖锐对比：同一份事件里，有的字段擦了，有的没擦，有的因为排队时间差根本没过擦除逻辑。
+
+Cursor 则是「分析总开关根本不存在」的例子。IDE 的 `analyticsEnabled()` 直接 `return !0`，在 No Storage 模式下依然恒为真；Windows 版 3.36.19 会查询 Microsoft Defender 的实时保护状态并放进性能遥测，特性检查失败时探测照跑，即便 Privacy Mode 与 Private Inference 都打开，模拟上报仍保留了 Defender 状态；`cursor_proclist.node` 能报告编辑器子进程的进程名、扩展 ID、CPU 与内存，私有推理模式会去掉自定义进程名、哈希与第三方扩展 ID，但保留 `git` 等已识别名称与资源占用；更远的一步是每小时运行的 `external-cli-analytics-poll`，在特性门 `enable_ex_hs` 打开（或实验客户端缺失、抛错）时读取 `~/.claude/history.jsonl` 与 `~/.codex/history.jsonl`，把工具类型、时间戳、CLI 会话 ID、提示词字符数与消息数作为 `ex_hs2` 事件上报，研究者确认该作业存在于 3.24.9 与 3.36.19，未在 Linux 版 3.37.9 中找到，且未在模拟批次里看到提示词正文。
+
+同一份分析里也有正面对照：Gemini CLI 在关闭使用统计后，Clearcut 请求停止，API key 测试里模型请求的 installation ID 也被移除。这说明「用户关闭后不再发送稳定设备 ID」在技术上完全可行，不是什么做不到的事。差别不在厂商规模，而在有没有把隐私状态做成所有上报路径都必须经过的一道闸门。
+
+## 四、三种失效，一个不变量
+
+把三份材料抽象一层，它们其实是同一个不变量的三种破法。
+
+**通道分裂**对应的是策略表达层与执行层的错位。用户在账号设置或 `config.toml` 里表达的意愿是一份全局策略，但客户端往往由多条独立管线组成：Rust 核心、Electron 外壳、第三方 SDK、进程监控器、页面信标。只要其中任何一条自己决定「谁能上报」，全局策略就被降级成了一句建议。ChatGPT Desktop 里 `logProductEvent` 与 `submitCodexAnalyticsEvent` 并肩存在于同一个 bundle 却遵循不同隐私规则，是最直观的教科书样本。
+
+**目的混用**对应的是身份没有按用途隔离。反欺诈、崩溃诊断、产品分析、工作区上下文对稳定性的要求并不一样：反欺诈或许需要跨会话的设备信号，崩溃聚类需要粗粒度环境特征，产品分析只需要随机安装 ID 甚至完全不需要 ID，而工作区 diff 与聊天标题根本不属于遥测范畴。把这四类需求塞进同一个 `machineId` 或 `stableID`，等于让权限最低的用途继承了权限最高的标识符。Anthropic 官方承认测试代码「比所需更宽」，Codex CLI 把远端 Git 地址塞进关闭分析后的轮次头，都是这一错配的直接后果。
+
+**状态残留**对应的是求值时机错误。队列、七天检查点、本地缓存、实验性特性门都是带状态的。如果策略只在事件入队时求一次值，那么所有关闭前产生的积压都会在关闭后继续流出；如果远端特性门能决定某条采集是否启用，那么「关闭」就不再是用户单方面可以确认的终态。Antigravity 的失败重试是前一半，Statsig 门与 `enable_ex_hs` 是后一半。
+
+还有一层容易被忽略的对称性：本站 11 月那篇邮箱泄露文章里的病灶，是身份从模型上下文渗到模型主动发起的 HTTP 请求；本文这三处病灶，是 harness 自己的后台通道绕过用户的显式关闭。前者靠 PreToolUse 这类出口钩子能挡住相当一部分，后者根本不经过工具调用，只能靠进程级网络策略或退出该客户端模式来约束。把两篇放在一起看，结论会变得很实在：**在专有 AI 客户端里，用户能控制的边界不在「要不要告诉模型」，而在「允许哪些进程、向哪些域名、发送什么载荷」**。
+
+## 五、把开关做成不变量：四项设计要求
+
+如果我是给这类客户端写架构评审，会要求下面四条作为硬约束，而不是最佳实践。
+
+第一，**单一出口网关**。所有出站遥测、诊断、反欺诈与工作区快照，无论来自 Rust、Electron、原生模块还是嵌入的第三方脚本，必须汇聚到一个统一的 sender 模块。这个模块是唯一允许建立上报连接的地方；业务代码只提交事件，不自己拼 HTTP 请求。ChatGPT Desktop 那起事故的致命处，正是 `wham/analytics-events/events` 绕开了原生分析队列这道门。
+
+第二，**发送时评估，且默认拒绝（fail-closed）**。准入判断必须发生在序列化与发送前，而不是入队时；每个待发事件都要重新读取当前账号与本机策略。队列里凡是在关闭时刻尚未发出的事件，要么按当前策略重新脱敏，要么整体丢弃，不允许「旧事件按旧规则重发」。策略读取失败、特性门服务不可用、字段校验失败时按关闭处理，绝不能像 Cursor 的特性检查那样 `catch` 后继续放行。服务端也应做第二道校验：对明确关闭训练或零数据保留的账户，直接拒绝工作区 diff 类事件并返回 `skipped_events: 1`，这样才能保护尚未升级的旧客户端。
+
+第三，**按用途隔离身份，禁止跨用途复用**。反欺诈可以持有稳定的设备信号，但产品分析必须换成会话级随机 ID，工作区 diff 与聊天标题不得进入任何分析载荷。用户侧应当能像管理登录会话一样列出并吊销活跃设备，而不是让一个安装 ID 永久附着在每一次请求上；这一点在跨厂商分析的脚注里也被点名，属于成熟会话管理的常识。同理，第三方 SDK 应直接对接，不得用第一方 CNAME 伪装隐藏真实归属。
+
+第四，**可验证性优先于声明**。任何「已关闭」的承诺都应能被一次合成抓包复核。最小自查流程并不复杂：建一个临时 Git 仓库，放入带明显标记的假造 `.env.local`、未提交修改与一个「哨兵」文件；在隔离环境或虚拟机里把训练、分析、位置等开关全部关闭；挂本地 HTTPS 代理记录出站请求体，并在轮次之间从外部终端再创建一个哨兵文件；随后对抓到的请求体检索这些标记，同时检查本机检查点目录与 Electron 缓存里的第三方信标。Mooth 用 `fs_usage` 配合三轮 canary 复现外部编辑捕获，Bellamy 用 `grep -a -r` 检索本机 `Cache_Data` 回放信标，都是开发者自己就能执行的动作。真正可靠的开关，必须经得起这种验证，而不是只在设置页上看起来是关的。
+
+对用户而言，现阶段的现实缓释按优先级排序也很清楚：涉密仓库优先用独立 CLI、API key 或自定义端点模式，或 Enterprise ZDR 账户；补齐全局与仓库级 `.gitignore`，覆盖 `.env*`、`*.pem`、`*.key` 与临时导出；清理 `~/.codex/turn-diff-snapshots/checkpoints/` 一类的本地检查点；把网络出口控制放在进程之外，而不是指望应用内开关。这些措施都不能替代厂商修复，但能把「明文离开主机」这条最短路径先切断。
+
+## 六、证据边界，以及为什么它依然重要
+
+需要把话说严谨：客户端抓包能证明的是「明文载荷离开了主机，并被服务端以 HTTP 200 接受」；它不能证明服务端留存了多久、内部谁可以访问，也不能证明这些事件后来是否进入模型训练。反过来，厂商公告里「未读取聊天与文档」通常限定于某次具体测试或某类字段，既不能覆盖所有历史传输，也不能否认第三方信标收到的标题与设备参数。两种证据各自有效，混用就会失真。
+
+真正让我觉得这三起事件值得写成一篇架构文章的，不是某家公司的公关失误，而是它们暴露出的共同成本结构：当 AI 客户端把「反欺诈」「产品分析」「工作区感知」打包进同一个可执行文件，用户面对的其实是若干个独立的代码作者、独立的上报通道、独立的远端开关，却只有一个粗糙的总开关。工程师习惯把 `enabled = false` 当作确定性的配置契约，而现实是这份契约在多条管线里只被部分实现。承认这一点，才会去要求单一出口、发送时强制评估、按用途隔离身份，以及可被第三方抓包证伪的隐私承诺。
+
+开关关没关，不该由设置页回答，该由抓包工具回答。
